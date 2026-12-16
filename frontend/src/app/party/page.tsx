@@ -2,7 +2,8 @@
 
 import React, { useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Users, Crown, ArrowRight, ShieldCheck, Sparkles, VolumeX } from "lucide-react";
+import Link from "next/link";
+import { Users, Crown, ArrowRight, ShieldCheck, Sparkles, VolumeX, RotateCcw } from "lucide-react";
 import { createPartyRoom, fetchPartyRoom } from "@/lib/api";
 import { useAuth } from "@/components/AuthProvider";
 
@@ -17,6 +18,7 @@ export default function PartyLobbyPage() {
   const [creating, setCreating] = useState(false);
   const [joining, setJoining] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [activeRoom, setActiveRoom] = useState<{ code: string; nickname: string; isHost: boolean } | null>(null);
 
   useEffect(() => {
     const codeFromUrl = searchParams.get("code");
@@ -27,6 +29,32 @@ export default function PartyLobbyPage() {
       setHostNick((prev) => prev || user.username);
       setJoinNick((prev) => prev || user.username);
     }
+
+    try {
+      const rawActive = localStorage.getItem("sloper_active_party");
+      if (rawActive) {
+        const parsed = JSON.parse(rawActive) as {
+          room_code: string;
+          nickname: string;
+          host_secret?: string;
+        };
+        if (parsed?.room_code) {
+          fetchPartyRoom(parsed.room_code)
+            .then(() => {
+              setActiveRoom({
+                code: parsed.room_code,
+                nickname: parsed.nickname,
+                isHost: Boolean(parsed.host_secret),
+              });
+            })
+            .catch(() => {
+              localStorage.removeItem("sloper_active_party");
+            });
+        }
+      }
+    } catch {
+      // ignore
+    }
   }, [searchParams, user]);
 
   const handleCreate = async (e: React.FormEvent) => {
@@ -36,14 +64,15 @@ export default function PartyLobbyPage() {
     setError(null);
     try {
       const res = await createPartyRoom(hostNick.trim());
-      sessionStorage.setItem(
-        `party_auth_${res.room_code}`,
-        JSON.stringify({
-          participant_id: res.participant_id,
-          host_secret: res.host_secret,
-          nickname: hostNick.trim(),
-        })
-      );
+      const payload = {
+        room_code: res.room_code,
+        participant_id: res.participant_id,
+        host_secret: res.host_secret,
+        nickname: hostNick.trim(),
+      };
+      sessionStorage.setItem(`party_auth_${res.room_code}`, JSON.stringify(payload));
+      localStorage.setItem(`party_auth_${res.room_code}`, JSON.stringify(payload));
+      localStorage.setItem("sloper_active_party", JSON.stringify(payload));
       router.push(`/party/${res.room_code}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось создать комнату");
@@ -60,20 +89,32 @@ export default function PartyLobbyPage() {
     setError(null);
     try {
       const data = await fetchPartyRoom(cleanCode);
-      if (data.room.participants.length >= data.room.max_players) {
+      // Preserve existing host credentials if this browser created the room
+      let existing: { participant_id?: string; host_secret?: string } | null = null;
+      try {
+        const saved =
+          localStorage.getItem(`party_auth_${cleanCode}`) ||
+          sessionStorage.getItem(`party_auth_${cleanCode}`);
+        if (saved) existing = JSON.parse(saved);
+      } catch {
+        // ignore
+      }
+
+      if (!existing?.host_secret && data.room.participants.length >= data.room.max_players) {
         setError("Комната уже заполнена (максимум 8 участников).");
         setJoining(false);
         return;
       }
-      const pid = `guest-${Math.random().toString(36).slice(2, 10)}`;
-      sessionStorage.setItem(
-        `party_auth_${cleanCode}`,
-        JSON.stringify({
-          participant_id: pid,
-          host_secret: "",
-          nickname: joinNick.trim(),
-        })
-      );
+
+      const payload = {
+        room_code: cleanCode,
+        participant_id: existing?.participant_id || `guest-${Math.random().toString(36).slice(2, 10)}`,
+        host_secret: existing?.host_secret || "",
+        nickname: joinNick.trim(),
+      };
+      sessionStorage.setItem(`party_auth_${cleanCode}`, JSON.stringify(payload));
+      localStorage.setItem(`party_auth_${cleanCode}`, JSON.stringify(payload));
+      localStorage.setItem("sloper_active_party", JSON.stringify(payload));
       router.push(`/party/${cleanCode}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Комната не найдена");
@@ -127,6 +168,26 @@ export default function PartyLobbyPage() {
           </div>
         </div>
       </div>
+
+      {activeRoom && (
+        <div className="rounded-2xl border border-[#22C55E]/40 bg-[#22C55E]/10 p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <p className="text-sm font-bold text-white">
+              Ваша активная комната: <span className="font-mono text-[#22C55E]">{activeRoom.code}</span>
+            </p>
+            <p className="text-xs text-[#A1A1AA]">
+              Вы входите как <strong>{activeRoom.nickname}</strong> ({activeRoom.isHost ? "Главный" : "Слопер"})
+            </p>
+          </div>
+          <Link
+            href={`/party/${activeRoom.code}`}
+            className="inline-flex items-center gap-2 rounded-xl bg-[#22C55E] px-5 py-2.5 text-sm font-bold text-[#09090F] hover:bg-[#16A34A] transition-colors shrink-0"
+          >
+            <RotateCcw className="h-4 w-4" />
+            <span>Вернуться в пати</span>
+          </Link>
+        </div>
+      )}
 
       {error && (
         <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300 text-center">

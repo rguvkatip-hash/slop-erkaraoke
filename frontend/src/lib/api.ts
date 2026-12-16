@@ -249,3 +249,15 @@ export async function fetchPartyRoom(room_code: string) {
     };
   }>(`/api/party/${encodeURIComponent(room_code)}`);
 }
+
+
+export async function autoFetchLyrics(q: string, duration = 180) {
+  return apiFetch<{
+    found: boolean;
+    synced?: boolean;
+    title?: string;
+    artist?: string;
+    lyrics: Song["lyrics_reference"];
+    melody: Song["reference_melody"];
+  }>(`/api/lyrics/auto?q=${encodeURIComponent(q)}&duration=${duration}`);
+}

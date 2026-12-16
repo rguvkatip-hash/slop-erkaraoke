@@ -25,7 +25,7 @@ import {
   Maximize2,
   Minimize2,
 } from "lucide-react";
-import { API_BASE, fetchSongs } from "@/lib/api";
+import { API_BASE, autoFetchLyrics, fetchSongs } from "@/lib/api";
 import { Song } from "@/lib/types";
 import { computeRms, DemoSynthPlayer, detectPitchYin, hzToNoteName } from "@/lib/yin";
 import { parseUltraStarTxt } from "@/lib/ultrastar";
@@ -104,8 +104,26 @@ export default function PartyRoomPage() {
   const [liveNote, setLiveNote] = useState("—");
   const [liveHz, setLiveHz] = useState<number | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [lyricOffset, setLyricOffset] = useState(0);
+  const [ytIsPlaying, setYtIsPlaying] = useState(true);
+  const [pauseMenuOpen, setPauseMenuOpen] = useState(false);
+  const [resumeCountdown, setResumeCountdown] = useState<number | null>(null);
+  const [analyserNode, setAnalyserNode] = useState<AnalyserNode | null>(null);
+  const [micSampleRate, setMicSampleRate] = useState(48000);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const ytHostRef = useRef<HTMLDivElement | null>(null);
+  const ytPlayerRef = useRef<{
+    getCurrentTime?: () => number;
+    getPlayerState?: () => number;
+    playVideo?: () => void;
+    pauseVideo?: () => void;
+    seekTo?: (sec: number, allowSeekAhead?: boolean) => void;
+  } | null>(null);
+  const lyricOffsetRef = useRef(0);
+  useEffect(() => {
+    lyricOffsetRef.current = lyricOffset;
+  }, [lyricOffset]);
 
   const wsRef = useRef<WebSocket | null>(null);
   const synthRef = useRef<DemoSynthPlayer | null>(null);
@@ -118,6 +136,10 @@ export default function PartyRoomPage() {
   const earnedHitsRef = useRef(0);
   const totalNoteTicksRef = useRef(0);
   const liveScoreRef = useRef(0);
+  const ytIsPlayingRef = useRef(true);
+  useEffect(() => {
+    ytIsPlayingRef.current = ytIsPlaying;
+  }, [ytIsPlaying]);
 
   useEffect(() => {
     roomRef.current = room;
@@ -130,8 +152,14 @@ export default function PartyRoomPage() {
   useEffect(() => {
     fetchSongs().then(setCatalog).catch(() => setCatalog([]));
     try {
-      const saved = sessionStorage.getItem(`party_auth_${roomCode}`);
-      if (saved) setAuth(JSON.parse(saved));
+      const saved =
+        localStorage.getItem(`party_auth_${roomCode}`) ||
+        sessionStorage.getItem(`party_auth_${roomCode}`);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        setAuth(parsed);
+        localStorage.setItem("sloper_active_party", JSON.stringify({ ...parsed, room_code: roomCode }));
+      }
     } catch {
       // ignore
     }
@@ -170,6 +198,13 @@ export default function PartyRoomPage() {
                 totalNoteTicksRef.current = 0;
                 liveScoreRef.current = 0;
                 setLiveScore(0);
+                setPauseMenuOpen(false);
+                setResumeCountdown(null);
+                setYtIsPlaying(true);
+                if (typeof document !== "undefined" && document.fullscreenElement) {
+                  void document.exitFullscreen().catch(() => {});
+                  setIsFullscreen(false);
+                }
               }
             }
             return msg.room;
@@ -203,6 +238,7 @@ export default function PartyRoomPage() {
       await micCtxRef.current?.close().catch(() => {});
       micCtxRef.current = null;
       analyserRef.current = null;
+      setAnalyserNode(null);
       setMicEnabled(false);
       setLiveNote("—");
       setLiveHz(null);
@@ -219,6 +255,8 @@ export default function PartyRoomPage() {
       analyser.fftSize = 2048;
       src.connect(analyser);
       analyserRef.current = analyser;
+      setMicSampleRate(ctx.sampleRate);
+      setAnalyserNode(analyser);
       setMicEnabled(true);
     } catch {
       setMicError("Разрешите доступ к микрофону в браузере, чтобы получать баллы.");
@@ -243,14 +281,14 @@ export default function PartyRoomPage() {
       if (!analyserRef.current || !micCtxRef.current) return;
       analyserRef.current.getFloatTimeDomainData(buf);
       const rms = computeRms(buf);
-      const isSinging = rms > 0.015;
+      const isSinging = rms > 0.01;
 
       let noteStr = "—";
       let detectedHz: number | null = null;
 
       if (isSinging) {
-        const { f0, confidence } = detectPitchYin(buf, micCtxRef.current.sampleRate);
-        if (f0 && confidence >= 0.58) {
+        const { f0, confidence } = detectPitchYin(buf, micCtxRef.current.sampleRate, 75, 1000, 0.2);
+        if (f0 && confidence >= 0.45) {
           detectedHz = f0;
           noteStr = hzToNoteName(f0);
         }
@@ -262,9 +300,12 @@ export default function PartyRoomPage() {
       const song = roomRef.current?.current_song;
       const melody = song?.reference_melody || [];
       const t = localTimeRef.current;
+      const activelyPlaying =
+        roomRef.current?.phase === "playing" &&
+        (song?.source_type === "youtube" ? ytIsPlayingRef.current : Boolean(roomRef.current?.playback?.is_playing));
 
-      if (roomRef.current?.phase === "playing" && roomRef.current?.playback?.is_playing && melody.length > 0) {
-        const refNote = melody.find((n) => t >= n.start - 0.12 && t <= n.end + 0.12);
+      if (activelyPlaying && melody.length > 0) {
+        const refNote = melody.find((n) => t >= n.start - 0.14 && t <= n.end + 0.14);
         if (refNote) {
           totalNoteTicksRef.current += 1;
           if (detectedHz) {
@@ -273,9 +314,9 @@ export default function PartyRoomPage() {
             while (folded - refNote.midi > 6) folded -= 12;
             while (refNote.midi - folded > 6) folded += 12;
             const semitoneDiff = Math.abs(folded - refNote.midi);
-            if (semitoneDiff <= 1.35) {
+            if (semitoneDiff <= 1.5) {
               earnedHitsRef.current += 1;
-            } else if (semitoneDiff <= 2.2) {
+            } else if (semitoneDiff <= 2.4) {
               earnedHitsRef.current += 0.4;
             }
           }
@@ -302,11 +343,91 @@ export default function PartyRoomPage() {
     return () => clearInterval(timer);
   }, [micEnabled]);
 
-  // Synchronized Demo Synth & Timer when phase === 'playing'
+  // Real YouTube IFrame Player API sync (locks localTime 1:1 to YouTube video playback!)
+  useEffect(() => {
+    const song = room?.current_song;
+    if (room?.phase !== "playing" || !song || song.source_type !== "youtube" || !song.youtube_id) {
+      ytPlayerRef.current = null;
+      return;
+    }
+
+    let cancelled = false;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+    const initPlayer = () => {
+      if (cancelled || !ytHostRef.current) return;
+      const YT = (window as unknown as {
+        YT?: { Player?: new (el: HTMLElement, opts: Record<string, unknown>) => unknown };
+      }).YT;
+      if (!YT?.Player) return;
+
+      ytHostRef.current.innerHTML = "";
+      const mountEl = document.createElement("div");
+      mountEl.className = "h-full w-full";
+      ytHostRef.current.appendChild(mountEl);
+
+      new YT.Player(mountEl, {
+        videoId: song.youtube_id,
+        width: "100%",
+        height: "100%",
+        playerVars: { autoplay: 1, rel: 0, modestbranding: 1 },
+        events: {
+          onReady: (ev: { target: { getCurrentTime?: () => number; playVideo?: () => void; pauseVideo?: () => void } }) => {
+            if (cancelled) return;
+            ytPlayerRef.current = ev.target;
+            ev.target.playVideo?.();
+            setYtIsPlaying(true);
+            pollTimer = setInterval(() => {
+              const t = ytPlayerRef.current?.getCurrentTime?.();
+              if (typeof t === "number" && Number.isFinite(t)) {
+                setLocalTime(Math.max(0, t + lyricOffsetRef.current));
+              }
+            }, 60);
+          },
+          onStateChange: (ev: { data: number }) => {
+            if (cancelled) return;
+            // 1 = PLAYING, 2 = PAUSED, 3 = BUFFERING
+            if (ev.data === 1) {
+              setYtIsPlaying(true);
+              setPauseMenuOpen(false);
+            } else if (ev.data === 2) {
+              setYtIsPlaying(false);
+              setPauseMenuOpen(true);
+            } else if (ev.data === 3) {
+              setYtIsPlaying(false);
+            }
+          },
+        },
+      });
+    };
+
+    const win = window as unknown as { YT?: { Player?: unknown }; onYouTubeIframeAPIReady?: () => void };
+    if (win.YT?.Player) {
+      initPlayer();
+    } else {
+      const prevCb = win.onYouTubeIframeAPIReady;
+      win.onYouTubeIframeAPIReady = () => {
+        prevCb?.();
+        initPlayer();
+      };
+      if (!document.querySelector('script[src="https://www.youtube.com/iframe_api"]')) {
+        const tag = document.createElement("script");
+        tag.src = "https://www.youtube.com/iframe_api";
+        document.head.appendChild(tag);
+      }
+    }
+
+    return () => {
+      cancelled = true;
+      if (pollTimer) clearInterval(pollTimer);
+    };
+  }, [room?.phase, room?.current_song?.id, room?.current_song?.youtube_id]);
+
+  // Synchronized Demo Synth & Timer when phase === 'playing' (for catalog_synth only; YouTube uses YT API above!)
   useEffect(() => {
     const song = room?.current_song;
     const playing = room?.phase === "playing" && Boolean(room?.playback?.is_playing);
-    if (!song || !playing) {
+    if (!song || !playing || song.source_type === "youtube") {
       synthRef.current?.stopAll();
       return;
     }
@@ -345,16 +466,34 @@ export default function PartyRoomPage() {
 
   const activeLineIdx = useMemo(() => {
     const lyrics = room?.current_song?.lyrics_reference || [];
-    return lyrics.findIndex((l) => localTime >= l.start && localTime <= l.end);
+    if (lyrics.length === 0) return -1;
+    const exact = lyrics.findIndex((l) => localTime >= l.start && localTime <= l.end);
+    if (exact >= 0) return exact;
+    const upcoming = lyrics.findIndex((l) => localTime < l.start);
+    return upcoming >= 0 ? upcoming : lyrics.length - 1;
   }, [room?.current_song, localTime]);
 
   const handleJoinInline = (e: React.FormEvent) => {
     e.preventDefault();
     if (!nickInput.trim()) return;
     const pid = `guest-${Math.random().toString(36).slice(2, 10)}`;
-    const nextAuth = { participant_id: pid, host_secret: "", nickname: nickInput.trim() };
+    const nextAuth = { room_code: roomCode, participant_id: pid, host_secret: "", nickname: nickInput.trim() };
     sessionStorage.setItem(`party_auth_${roomCode}`, JSON.stringify(nextAuth));
+    localStorage.setItem(`party_auth_${roomCode}`, JSON.stringify(nextAuth));
+    localStorage.setItem("sloper_active_party", JSON.stringify(nextAuth));
     setAuth(nextAuth);
+  };
+
+  const exitToPartyLobby = () => {
+    setPauseMenuOpen(false);
+    setResumeCountdown(null);
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+      setIsFullscreen(false);
+    }
+    if (isHost) {
+      wsRef.current?.send(JSON.stringify({ type: "back_to_lobby" }));
+    }
   };
 
   const copyInviteLink = async () => {
@@ -376,44 +515,80 @@ export default function PartyRoomPage() {
     );
   };
 
-  const handleYouTubeAction = (action: "suggest" | "launch") => {
+  const resolveYouTubeWithLyrics = async (ytId: string, rawTitle: string, rawArtist: string): Promise<Song> => {
+    let title = rawTitle;
+    let artist = rawArtist;
+    if (!title || title.startsWith("YouTube (")) {
+      try {
+        const oe = await fetch(`https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${ytId}&format=json`);
+        if (oe.ok) {
+          const d = await oe.json();
+          if (d.title) title = d.title;
+          if (d.author_name) artist = d.author_name.replace(/\s*-\s*Topic$/i, "");
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const cleanQuery = `${artist !== "YouTube" ? artist + " " : ""}${title}`
+      .replace(/\(official.*?\)|\[official.*?\]|official video|lyrics|hd|4k/gi, "")
+      .trim();
+
+    let lyrics: Song["lyrics_reference"] = [];
+    let melody: Song["reference_melody"] = [];
+    try {
+      const lyr = await autoFetchLyrics(cleanQuery || title, 180);
+      if (lyr.found) {
+        lyrics = lyr.lyrics;
+        melody = lyr.melody;
+      }
+    } catch {
+      // ignore
+    }
+
+    const duration = lyrics.length > 0 ? Math.ceil(lyrics[lyrics.length - 1].end + 3) : 180;
+    return {
+      id: `yt-${ytId}`,
+      title: title || `YouTube (${ytId})`,
+      artist: artist || "YouTube",
+      cover_url: "linear-gradient(135deg, #EF4444 0%, #8B5CF6 100%)",
+      duration,
+      genre: "YouTube",
+      language: "ru",
+      source_type: "youtube",
+      youtube_id: ytId,
+      lyrics_reference: lyrics,
+      reference_melody: melody,
+      has_word_sync: lyrics.some((l) => (l.words?.length || 0) > 0),
+      is_demo: false,
+      plays_count: 0,
+      created_at: new Date().toISOString(),
+    };
+  };
+
+  const handleYouTubeAction = async (action: "suggest" | "launch") => {
     const ytId = extractYouTubeId(ytInput);
     if (!ytId) return;
-    const title = ytTitleInput.trim() || `YouTube (${ytId})`;
+    const title = ytTitleInput.trim();
+    setYtInput("");
+    setYtTitleInput("");
 
     if (action === "launch" && isHost) {
-      const ytSong: Song = {
-        id: `yt-${ytId}`,
-        title,
-        artist: "YouTube",
-        cover_url: "linear-gradient(135deg, #EF4444 0%, #8B5CF6 100%)",
-        duration: 180,
-        genre: "YouTube",
-        language: "ru",
-        source_type: "youtube",
-        youtube_id: ytId,
-        lyrics_reference: [],
-        reference_melody: [],
-        has_word_sync: false,
-        is_demo: false,
-        plays_count: 0,
-        created_at: new Date().toISOString(),
-      };
+      const ytSong = await resolveYouTubeWithLyrics(ytId, title, "YouTube");
       selectSongAsHost(ytSong);
     } else {
       wsRef.current?.send(
         JSON.stringify({
           type: "suggest_song",
           song_id: `yt-${ytId}`,
-          title,
+          title: title || `YouTube (${ytId})`,
           artist: "YouTube",
           source_type: "youtube",
           youtube_id: ytId,
         })
       );
     }
-    setYtInput("");
-    setYtTitleInput("");
   };
 
   const handleUltraStarLaunch = () => {
@@ -441,26 +616,10 @@ export default function PartyRoomPage() {
     );
   };
 
-  const selectSuggestionAsHost = (sug: PartySuggestion) => {
+  const selectSuggestionAsHost = async (sug: PartySuggestion) => {
     if (!isHost) return;
     if (sug.source_type === "youtube" && sug.youtube_id) {
-      const ytSong: Song = {
-        id: sug.song_id,
-        title: sug.title,
-        artist: sug.artist,
-        cover_url: "linear-gradient(135deg, #EF4444 0%, #8B5CF6 100%)",
-        duration: 180,
-        genre: "YouTube",
-        language: "ru",
-        source_type: "youtube",
-        youtube_id: sug.youtube_id,
-        lyrics_reference: [],
-        reference_melody: [],
-        has_word_sync: false,
-        is_demo: false,
-        plays_count: 0,
-        created_at: new Date().toISOString(),
-      };
+      const ytSong = await resolveYouTubeWithLyrics(sug.youtube_id, sug.title, sug.artist);
       selectSongAsHost(ytSong, sug.id);
       return;
     }
@@ -477,15 +636,72 @@ export default function PartyRoomPage() {
     );
   };
 
+  // 3-2-1 Resume Countdown Timer
+  useEffect(() => {
+    if (resumeCountdown === null) return;
+    if (resumeCountdown <= 0) {
+      setResumeCountdown(null);
+      setPauseMenuOpen(false);
+      if (room?.current_song?.source_type === "youtube") {
+        ytPlayerRef.current?.playVideo?.();
+        setYtIsPlaying(true);
+      } else if (isHost) {
+        wsRef.current?.send(
+          JSON.stringify({ type: "playback_sync", is_playing: true, current_time: localTimeRef.current })
+        );
+      }
+      return;
+    }
+    const timer = setTimeout(() => {
+      setResumeCountdown((c) => (c !== null ? c - 1 : null));
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [resumeCountdown, isHost, room?.current_song?.source_type]);
+
+  const openPauseMenu = () => {
+    if (room?.current_song?.source_type === "youtube") {
+      ytPlayerRef.current?.pauseVideo?.();
+      setYtIsPlaying(false);
+    } else if (isHost) {
+      wsRef.current?.send(
+        JSON.stringify({ type: "playback_sync", is_playing: false, current_time: localTimeRef.current })
+      );
+    }
+    setResumeCountdown(null);
+    setPauseMenuOpen(true);
+  };
+
+  const handleResumeWithCountdown = () => {
+    setPauseMenuOpen(false);
+    setResumeCountdown(3);
+  };
+
+  const handleRestartSong = () => {
+    setLocalTime(0);
+    lastNoteIdxRef.current = -1;
+    earnedHitsRef.current = 0;
+    totalNoteTicksRef.current = 0;
+    liveScoreRef.current = 0;
+    setLiveScore(0);
+    if (room?.current_song?.source_type === "youtube") {
+      ytPlayerRef.current?.seekTo?.(0, true);
+      ytPlayerRef.current?.pauseVideo?.();
+    } else if (isHost) {
+      wsRef.current?.send(JSON.stringify({ type: "playback_sync", is_playing: false, current_time: 0 }));
+    }
+    setPauseMenuOpen(false);
+    setResumeCountdown(3);
+  };
+
   const toggleHostPlayback = () => {
-    if (!isHost || !room) return;
-    wsRef.current?.send(
-      JSON.stringify({
-        type: "playback_sync",
-        is_playing: !room.playback.is_playing,
-        current_time: localTime,
-      })
-    );
+    if (!room) return;
+    const currentlyPlaying =
+      room.current_song?.source_type === "youtube" ? ytIsPlaying : Boolean(room.playback.is_playing);
+    if (currentlyPlaying) {
+      openPauseMenu();
+    } else {
+      handleResumeWithCountdown();
+    }
   };
 
   const toggleFullscreen = async () => {
@@ -692,15 +908,26 @@ export default function PartyRoomPage() {
               {/* Floating Top Bar */}
               <div className="relative z-20 flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#09090F]/80 backdrop-blur-md px-4 sm:px-6 py-3">
                 <div className="flex items-center gap-3 min-w-0">
-                  {isHost && (
+                  {isHost ? (
                     <button
                       type="button"
-                      onClick={() => wsRef.current?.send(JSON.stringify({ type: "back_to_lobby" }))}
+                      onClick={exitToPartyLobby}
                       className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-[#171724] px-3 py-1.5 text-xs font-medium text-white hover:border-[#8B5CF6] cursor-pointer"
                     >
                       <ArrowLeft className="h-3.5 w-3.5" />
-                      <span>К выбору</span>
+                      <span>В лобби комнаты</span>
                     </button>
+                  ) : (
+                    <Link
+                      href="/party"
+                      onClick={() => {
+                        if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-[#171724] px-3 py-1.5 text-xs font-medium text-white hover:border-[#8B5CF6]"
+                    >
+                      <ArrowLeft className="h-3.5 w-3.5" />
+                      <span>В лобби</span>
+                    </Link>
                   )}
                   <div className="min-w-0">
                     <h2 className="truncate font-display text-sm sm:text-base font-bold text-white">{currentSong.title}</h2>
@@ -709,6 +936,25 @@ export default function PartyRoomPage() {
                 </div>
 
                 <div className="flex items-center gap-2.5 shrink-0">
+                  <div className="hidden sm:flex items-center gap-1 rounded-xl border border-white/15 bg-[#171724] px-2.5 py-1 text-xs">
+                    <span className="text-[#A1A1AA]">Синхр:</span>
+                    <button
+                      type="button"
+                      onClick={() => setLyricOffset((o) => Math.round((o - 0.5) * 10) / 10)}
+                      className="px-1.5 text-white hover:text-[#38BDF8] cursor-pointer"
+                    >
+                      −0.5с
+                    </button>
+                    <span className="font-mono text-[#38BDF8]">{lyricOffset > 0 ? `+${lyricOffset}с` : `${lyricOffset}с`}</span>
+                    <button
+                      type="button"
+                      onClick={() => setLyricOffset((o) => Math.round((o + 0.5) * 10) / 10)}
+                      className="px-1.5 text-white hover:text-[#38BDF8] cursor-pointer"
+                    >
+                      +0.5с
+                    </button>
+                  </div>
+
                   <button
                     type="button"
                     onClick={() => void toggleMic()}
@@ -722,16 +968,22 @@ export default function PartyRoomPage() {
                     <span>{micEnabled ? `Микрофон (${liveNote})` : "Включить микрофон"}</span>
                   </button>
 
-                  {isHost && (
-                    <button
-                      type="button"
-                      onClick={toggleHostPlayback}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-[#8B5CF6] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#A855F7] cursor-pointer"
-                    >
-                      {room?.playback.is_playing ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5 fill-current" />}
-                      <span>{room?.playback.is_playing ? "Пауза" : "Продолжить"}</span>
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={toggleHostPlayback}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#8B5CF6] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#A855F7] cursor-pointer"
+                  >
+                    {(currentSong.source_type === "youtube" ? ytIsPlaying : room?.playback.is_playing) ? (
+                      <Pause className="h-3.5 w-3.5" />
+                    ) : (
+                      <Play className="h-3.5 w-3.5 fill-current" />
+                    )}
+                    <span>
+                      {(currentSong.source_type === "youtube" ? ytIsPlaying : room?.playback.is_playing)
+                        ? "Пауза"
+                        : "Продолжить"}
+                    </span>
+                  </button>
 
                   <button
                     type="button"
@@ -747,13 +999,7 @@ export default function PartyRoomPage() {
               {/* Full-Screen Video / Stage Area */}
               <div className="relative flex-1 w-full bg-black overflow-hidden flex items-center justify-center">
                 {currentSong.source_type === "youtube" && currentSong.youtube_id ? (
-                  <iframe
-                    className="h-full w-full"
-                    src={`https://www.youtube.com/embed/${currentSong.youtube_id}?autoplay=1&enablejsapi=1`}
-                    title={currentSong.title}
-                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                    allowFullScreen
-                  />
+                  <div ref={ytHostRef} className="h-full w-full" />
                 ) : (
                   <div className="absolute inset-0 bg-gradient-to-br from-[#09090F] via-[#11111B] to-[#1E1B4B]" />
                 )}
@@ -763,8 +1009,15 @@ export default function PartyRoomPage() {
                   <PitchLaneCanvas
                     currentTime={localTime}
                     liveHz={liveHz}
+                    analyser={analyserNode}
+                    micSampleRate={micSampleRate}
+                    micEnabled={micEnabled}
                     referenceMelody={currentSong.reference_melody || []}
-                    isPlaying={Boolean(room?.playback.is_playing)}
+                    isPlaying={
+                      currentSong.source_type === "youtube"
+                        ? ytIsPlaying && !pauseMenuOpen && resumeCountdown === null
+                        : Boolean(room?.playback.is_playing) && !pauseMenuOpen && resumeCountdown === null
+                    }
                     className="border-0 bg-black/25 backdrop-blur-[1px]"
                   />
                 </div>
@@ -808,25 +1061,103 @@ export default function PartyRoomPage() {
                 </aside>
               </div>
 
-              {/* Bottom Lyrics Bar */}
-              {(currentSong.lyrics_reference || []).length > 0 && (
-                <div className="relative z-20 border-t border-white/10 bg-[#09090F]/95 px-6 py-4 text-center space-y-1">
-                  {activeLineIdx >= 0 ? (
-                    <>
-                      <p className="font-display text-xl sm:text-3xl font-bold bg-gradient-to-r from-[#38BDF8] via-[#A855F7] to-[#EC4899] bg-clip-text text-transparent">
-                        {currentSong.lyrics_reference[activeLineIdx].text}
-                      </p>
-                      {currentSong.lyrics_reference[activeLineIdx + 1] && (
-                        <p className="text-sm text-[#A1A1AA]">
-                          {currentSong.lyrics_reference[activeLineIdx + 1].text}
-                        </p>
+              {/* 3-2-1 Resume Countdown Overlay */}
+              {resumeCountdown !== null && resumeCountdown > 0 && (
+                <div className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/65 backdrop-blur-sm">
+                  <p className="text-xs uppercase tracking-widest text-[#38BDF8] mb-2">Приготовьтесь</p>
+                  <div className="font-display text-8xl font-extrabold bg-gradient-to-r from-[#38BDF8] via-[#A855F7] to-[#EC4899] bg-clip-text text-transparent">
+                    {resumeCountdown}
+                  </div>
+                </div>
+              )}
+
+              {/* Pause Menu Overlay */}
+              {pauseMenuOpen && resumeCountdown === null && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-md p-4">
+                  <div className="w-full max-w-sm rounded-3xl border border-white/15 bg-[#171724] p-7 text-center space-y-5 shadow-2xl">
+                    <div className="space-y-1">
+                      <span className="text-xs font-semibold uppercase tracking-widest text-[#A855F7]">Пауза</span>
+                      <h3 className="font-display text-xl font-bold text-white truncate">{currentSong.title}</h3>
+                      <p className="text-xs text-[#A1A1AA] truncate">{currentSong.artist}</p>
+                    </div>
+
+                    <div className="space-y-2.5">
+                      <button
+                        type="button"
+                        onClick={handleResumeWithCountdown}
+                        className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#EC4899] py-3.5 text-sm font-bold text-white shadow-lg hover:opacity-95 cursor-pointer"
+                      >
+                        <Play className="h-4 w-4 fill-current" />
+                        <span>Resume (3… 2… 1…)</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleRestartSong}
+                        className="w-full rounded-xl border border-white/15 bg-[#11111B] py-3 text-sm font-semibold text-white hover:border-[#38BDF8] cursor-pointer"
+                      >
+                        Начать заново
+                      </button>
+
+                      {isHost && (
+                        <button
+                          type="button"
+                          onClick={exitToPartyLobby}
+                          className="w-full rounded-xl border border-white/10 bg-transparent py-3 text-sm font-medium text-[#A1A1AA] hover:text-white cursor-pointer"
+                        >
+                          Выбрать другую песню
+                        </button>
                       )}
-                    </>
-                  ) : (
-                    <p className="text-sm text-[#A1A1AA]">
-                      {currentSong.lyrics_reference[0]?.text || "Приготовьтесь петь..."}
-                    </p>
-                  )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Elevated Word-by-Word Karaoke Lyrics Overlay */}
+              {(currentSong.lyrics_reference || []).length > 0 && (
+                <div className="pointer-events-none absolute bottom-28 sm:bottom-36 inset-x-4 sm:inset-x-10 z-20 flex justify-center">
+                  <div className="max-w-5xl w-full rounded-2xl border border-white/10 bg-[#09090F]/82 px-6 py-4 text-center space-y-1.5 backdrop-blur-md shadow-2xl">
+                    {activeLineIdx >= 0 ? (
+                      <>
+                        <div className="font-display text-2xl sm:text-4xl font-bold flex flex-wrap items-center justify-center gap-x-3">
+                          {currentSong.lyrics_reference[activeLineIdx].words &&
+                          currentSong.lyrics_reference[activeLineIdx].words!.length > 0 ? (
+                            currentSong.lyrics_reference[activeLineIdx].words!.map((w, wi) => {
+                              const isWordNow = localTime >= w.start && localTime <= w.end;
+                              const isWordDone = localTime > w.end;
+                              return (
+                                <span
+                                  key={wi}
+                                  className={`transition-all duration-150 ${
+                                    isWordNow
+                                      ? "scale-110 bg-gradient-to-r from-[#38BDF8] via-[#A855F7] to-[#EC4899] bg-clip-text text-transparent underline decoration-[#38BDF8] decoration-2 underline-offset-4"
+                                      : isWordDone
+                                      ? "text-white"
+                                      : "text-white/55"
+                                  }`}
+                                >
+                                  {w.word}
+                                </span>
+                              );
+                            })
+                          ) : (
+                            <span className="bg-gradient-to-r from-[#38BDF8] via-[#A855F7] to-[#EC4899] bg-clip-text text-transparent">
+                              {currentSong.lyrics_reference[activeLineIdx].text}
+                            </span>
+                          )}
+                        </div>
+                        {currentSong.lyrics_reference[activeLineIdx + 1] && (
+                          <p className="text-sm text-[#A1A1AA]">
+                            {currentSong.lyrics_reference[activeLineIdx + 1].text}
+                          </p>
+                        )}
+                      </>
+                    ) : (
+                      <p className="text-sm text-[#A1A1AA]">
+                        {currentSong.lyrics_reference[0]?.text || "Приготовьтесь петь..."}
+                      </p>
+                    )}
+                  </div>
                 </div>
               )}
             </div>

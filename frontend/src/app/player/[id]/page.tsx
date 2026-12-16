@@ -59,6 +59,8 @@ export default function KaraokePlayerPage() {
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
   const [liveRms, setLiveRms] = useState(0);
   const [liveHz, setLiveHz] = useState<number | null>(null);
+  const [analyserNode, setAnalyserNode] = useState<AnalyserNode | null>(null);
+  const [micSampleRate, setMicSampleRate] = useState(48000);
   const [status, setStatus] = useState<EngineStatus>("Ожидание исполнения");
   const [analyzing, setAnalyzing] = useState(false);
 
@@ -165,6 +167,7 @@ export default function KaraokePlayerPage() {
       await micCtxRef.current?.close().catch(() => {});
       micCtxRef.current = null;
       analyserRef.current = null;
+      setAnalyserNode(null);
       setMicEnabled(false);
       setLiveRms(0);
       setLiveHz(null);
@@ -184,6 +187,8 @@ export default function KaraokePlayerPage() {
       analyser.fftSize = 2048;
       src.connect(analyser);
       analyserRef.current = analyser;
+      setMicSampleRate(ctx.sampleRate);
+      setAnalyserNode(analyser);
       setMicEnabled(true);
       setStatus("Микрофон подключён");
       await refreshDevices();
@@ -518,6 +523,9 @@ export default function KaraokePlayerPage() {
         <PitchLaneCanvas
           currentTime={currentTime}
           liveHz={liveHz}
+          analyser={analyserNode}
+          micSampleRate={micSampleRate}
+          micEnabled={micEnabled}
           referenceMelody={song.reference_melody || []}
           isPlaying={isPlaying}
         />
