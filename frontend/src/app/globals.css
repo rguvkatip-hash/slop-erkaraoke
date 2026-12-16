@@ -1,0 +1,94 @@
+@import "tailwindcss";
+
+:root {
+  --bg-primary: #09090F;
+  --bg-secondary: #11111B;
+  --bg-card: #171724;
+  --accent-purple: #8B5CF6;
+  --accent-neon: #A855F7;
+  --accent-cyan: #38BDF8;
+  --accent-pink: #EC4899;
+  --accent-success: #22C55E;
+  --text-primary: #FFFFFF;
+  --text-secondary: #A1A1AA;
+}
+
+@theme inline {
+  --color-background: var(--bg-primary);
+  --color-foreground: var(--text-primary);
+  --font-sans: var(--font-inter);
+  --font-display: var(--font-manrope);
+  --font-mono: var(--font-geist-mono);
+}
+
+html {
+  background-color: #09090F;
+  color: #FFFFFF;
+  scroll-behavior: smooth;
+}
+
+body {
+  background-color: #09090F;
+  color: #FFFFFF;
+  font-family: var(--font-inter), system-ui, -apple-system, sans-serif;
+  overflow-x: hidden;
+}
+
+.font-display {
+  font-family: var(--font-manrope), var(--font-inter), system-ui, sans-serif;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: #09090F;
+}
+::-webkit-scrollbar-thumb {
+  background: #27273A;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #3F3F5E;
+}
+
+/* Glass card utility */
+.glass-card {
+  background: rgba(23, 23, 36, 0.72);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.neon-glow-purple {
+  box-shadow: 0 0 32px -8px rgba(139, 92, 246, 0.45);
+}
+
+.neon-glow-cyan {
+  box-shadow: 0 0 32px -8px rgba(56, 189, 248, 0.4);
+}
+
+@keyframes gradient-shift {
+  0% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+.animate-gradient-text {
+  background-size: 200% 200%;
+  animation: gradient-shift 6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+/* Mandatory Accessibility: Respect prefers-reduced-motion */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
