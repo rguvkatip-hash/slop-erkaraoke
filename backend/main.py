@@ -728,3 +728,123 @@ async def party_websocket(websocket: WebSocket, room_code: str):
     except Exception:
         room.participants.pop(participant_id, None)
         await party_manager.broadcast(room, "room_state")
+
+
+# ---------------- Auto Lyrics & Melody Alignment (LRCLIB) ----------------
+
+def _parse_lrc_to_lyrics(lrc_text: str, duration: int) -> List[Dict[str, Any]]:
+    import re
+    raw_lines: List[tuple[float, str]] = []
+    pattern = re.compile(r"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]\s*(.*)")
+    for line in lrc_text.splitlines():
+        m = pattern.match(line.strip())
+        if not m:
+            continue
+        mins = int(m.group(1))
+        secs = int(m.group(2))
+        frac_str = m.group(3) or "0"
+        frac = int(frac_str) / (10 ** len(frac_str))
+        t = round(mins * 60 + secs + frac, 2)
+        text = m.group(4).strip()
+        if text:
+            raw_lines.append((t, text))
+
+    raw_lines.sort(key=lambda x: x[0])
+    result: List[Dict[str, Any]] = []
+    for i, (start_t, text) in enumerate(raw_lines):
+        end_t = raw_lines[i + 1][0] if i + 1 < len(raw_lines) else float(max(start_t + 4.0, duration))
+        end_t = round(max(start_t + 1.2, min(end_t, start_t + 10.0)), 2)
+        words_raw = [w for w in text.split(" ") if w]
+        words = []
+        if words_raw:
+            step = (end_t - start_t) / len(words_raw)
+            for wi, w in enumerate(words_raw):
+                words.append({
+                    "word": w,
+                    "start": round(start_t + wi * step, 2),
+                    "end": round(start_t + (wi + 1) * step, 2),
+                })
+        result.append({"start": start_t, "end": end_t, "text": text, "words": words})
+    return result
+
+
+def _lyrics_to_guide_notes(lyrics: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    # Group words into natural phrase-level vocal guide bars (avoid artificial up/down zig-zag)
+    phrase_pitches = [60, 62, 64, 62, 60, 64, 65, 64]
+    melody: List[Dict[str, Any]] = []
+    for line_idx, line in enumerate(lyrics):
+        words = line.get("words") or []
+        if not words:
+            continue
+        base_midi = phrase_pitches[line_idx % len(phrase_pitches)]
+        # Keep each line cohesive with at most a gentle 1-2 semitone phrase cadence at the end
+        for wi, w in enumerate(words):
+            is_last = wi == len(words) - 1 and len(words) > 2
+            midi = base_midi + (2 if wi == len(words) // 2 and len(words) > 4 else (-1 if is_last else 0))
+            hz = round(440.0 * (2 ** ((midi - 69) / 12.0)), 2)
+            melody.append({"start": w["start"], "end": w["end"], "midi": midi, "hz": hz})
+    return melody
+
+
+@app.get("/api/lyrics/auto")
+def auto_fetch_lyrics(q: str, duration: int = 180) -> Dict[str, Any]:
+    import urllib.parse
+    import urllib.request
+
+    clean_q = q.strip()
+    if not clean_q:
+        return {"found": False, "lyrics": [], "melody": []}
+
+    url = f"https://lrclib.net/api/search?q={urllib.parse.quote(clean_q)}"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "sloperKAraoke/1.0"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            items = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return {"found": False, "lyrics": [], "melody": []}
+
+    if not isinstance(items, list) or not items:
+        return {"found": False, "lyrics": [], "melody": []}
+
+    # Prefer syncedLyrics
+    best = next((it for it in items if it.get("syncedLyrics")), items[0])
+    synced = best.get("syncedLyrics") or ""
+    plain = best.get("plainLyrics") or ""
+
+    if synced:
+        lyrics = _parse_lrc_to_lyrics(synced, duration)
+        melody = _lyrics_to_guide_notes(lyrics)
+        return {
+            "found": True,
+            "synced": True,
+            "title": best.get("trackName") or clean_q,
+            "artist": best.get("artistName") or "",
+            "lyrics": lyrics,
+            "melody": melody,
+        }
+
+    if plain:
+        lines = [l.strip() for l in plain.splitlines() if l.strip()]
+        step = max(2.0, (duration - 4) / max(1, len(lines)))
+        lyrics = []
+        for idx, text in enumerate(lines):
+            st = round(2.0 + idx * step, 2)
+            en = round(st + step, 2)
+            words_raw = [w for w in text.split(" ") if w]
+            wstep = (en - st) / max(1, len(words_raw))
+            words = [
+                {"word": w, "start": round(st + wi * wstep, 2), "end": round(st + (wi + 1) * wstep, 2)}
+                for wi, w in enumerate(words_raw)
+            ]
+            lyrics.append({"start": st, "end": en, "text": text, "words": words})
+        melody = _lyrics_to_guide_notes(lyrics)
+        return {
+            "found": True,
+            "synced": False,
+            "title": best.get("trackName") or clean_q,
+            "artist": best.get("artistName") or "",
+            "lyrics": lyrics,
+            "melody": melody,
+        }
+
+    return {"found": False, "lyrics": [], "melody": []}
